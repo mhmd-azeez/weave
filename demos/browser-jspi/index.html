@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Weave JSPI browser smoke test</title>
+  </head>
+  <body>
+    <h1>Weave JSPI browser smoke test</h1>
+    <pre id="result">Running real browser checks...</pre>
+    <script type="module">
+      import { WeaveInstance } from "/weave.mjs";
+      import { jspiReturnWasm } from "/jspi-return-fixture.mjs";
+
+      function assert(condition, message) {
+        if (!condition) throw new Error(message);
+      }
+
+      function later(value) {
+        return new Promise((resolve) => window.setTimeout(() => resolve(value), 8));
+      }
+
+      function instance(imports) {
+        const names = ["value", "wide", "tick", "load", "first", "second"];
+        const host = Object.fromEntries(names.map((name) => [
+          name,
+          imports[name] ?? (() => later(0)),
+        ]));
+        return new WeaveInstance(
+          jspiReturnWasm(),
+          new Map([["jspi.browser.v1", {
+            imports: { host },
+            snapshot: () => new Uint8Array(),
+            restore: () => {},
+          }]]),
+          {
+            suspendingImports: names.map((name) => ({ module: "host", name })),
+          },
+        );
+      }
+
+      async function run() {
+        assert(typeof WebAssembly.Suspending === "function", "WebAssembly.Suspending is unavailable");
+        assert(typeof WebAssembly.promising === "function", "WebAssembly.promising is unavailable");
+
+        const scalar = instance({ value: () => later(40) });
+        await scalar.instantiate();
+        await scalar.init();
+        assert(await scalar.promisingExports.get("add")() === 45, "i32 result did not flow through Wasm arithmetic");
+        assert((await scalar.drive("add", [])).results[0] === 45, "WeaveInstance lost the i32 entry result");
+
+        const ticks = [];
+        const repeated = instance({
+          tick(value) {
+            ticks.push(value);
+            return later(value * 2);
+          },
+        });
+        await repeated.instantiate();
+        await repeated.init();
+        assert((await repeated.drive("loop", [3])).results[0] === 12, "nested repeated suspensions returned the wrong sum");
+        assert(ticks.join(",") === "1,2,3", `expected three ordered suspensions, got ${ticks.join(",")}`);
+
+        const initialized = instance({ load: () => later(0x1234) });
+        await initialized.instantiate();
+        await initialized.init();
+        assert((await initialized.drive("read", [])).results[0] === 0x1234, "async init result was not stored in memory");
+
+        const calls = [];
+        const source = instance({
+          first() {
+            calls.push("first");
+            return later(17);
+          },
+        });
+        await source.instantiate();
+        await source.init();
+        source.pollMode = { afterPolls: 0 };
+        const outcome = await source.drive("checkpoint", [], () => "hold");
+        assert(outcome.status === "held", "entry did not hold after its normal poll unwind");
+        const snapshot = source.checkpoint();
+
+        const target = instance({
+          first() {
+            calls.push("unexpected-first");
+            return later(-1);
+          },
+          second() {
+            calls.push("second");
+            return later(25);
+          },
+        });
+        await target.instantiate();
+        target.restore(snapshot);
+        const resumed = await target.drive(null, null);
+        assert(resumed.status === "done" && resumed.results[0] === 42, "restored resume returned the wrong value");
+        assert(calls.join(",") === "first,second", `unexpected restored import calls: ${calls.join(",")}`);
+
+        return [
+          "JSPI feature detection: passed",
+          "async i32 return and Wasm arithmetic: passed",
+          "nested repeated suspensions: passed",
+          "async initialization result: passed",
+          "checkpoint, restore, resume, and second async result: passed",
+        ];
+      }
+
+      window.__weaveJspiSmoke = run().then((checks) => {
+        document.querySelector("#result").textContent = checks.join("\n");
+        return { checks };
+      }).catch((error) => {
+        document.querySelector("#result").textContent = `FAIL: ${error.stack ?? error}`;
+        throw error;
+      });
+    </script>
+  </body>
+</html>

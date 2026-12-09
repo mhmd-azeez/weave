@@ -22,6 +22,10 @@ cargo run --locked --release -p weave-cli -- transform js/test-support/lifecycle
   --period 1 --stack-pages 2 -o "$FIXTURE_DIR/lifecycle.woven.wasm"
 WEAVE_LIFECYCLE_FIXTURE="$FIXTURE_DIR/lifecycle.woven.wasm" \
   "$NODE_BIN" --test js/weave-lifecycle.test.mjs js/weave-lifecycle-migration.test.mjs
+cargo run --locked --release -p weave-cli -- transform js/test-support/jspi.wat \
+  --period 1 --stack-pages 2 -o "$FIXTURE_DIR/jspi.woven.wasm"
+WEAVE_JSPI_FIXTURE="$FIXTURE_DIR/jspi.woven.wasm" \
+  "$NODE_BIN" --test js/weave-jspi.test.mjs
 (
   cd go/weave-wazero
   go test -mod=readonly -count=1 ./...

@@ -913,6 +913,98 @@ function requireSynchronous(result, operation) {
   }
 }
 
+function declaredModuleImports(wasm) {
+  const imports = [];
+  const state = { pos: 8 };
+  while (state.pos < wasm.length) {
+    const id = wasm[state.pos++];
+    const size = readU32Leb(wasm, state, wasm.length, "section size");
+    const sectionEnd = state.pos + size;
+    if (!Number.isSafeInteger(sectionEnd) || sectionEnd > wasm.length) {
+      throw new Error("WebAssembly section extends past end of module");
+    }
+    if (id === 2) {
+      const count = readU32Leb(wasm, state, sectionEnd, "import count");
+      for (let i = 0; i < count; i++) {
+        const module = readName(wasm, state, sectionEnd, "import module name");
+        const name = readName(wasm, state, sectionEnd, "import field name");
+        if (state.pos >= sectionEnd) throw new Error("truncated import descriptor");
+        const kind = wasm[state.pos++];
+        imports.push({ module, name, kind });
+        switch (kind) {
+          case 0:
+            readU32Leb(wasm, state, sectionEnd, "imported function type index");
+            break;
+          case 1:
+            skipReferenceType(wasm, state, sectionEnd, "imported table reference type");
+            memoryLimits(wasm, state, sectionEnd, "imported table limits");
+            break;
+          case 2:
+            memoryLimits(wasm, state, sectionEnd, "imported memory");
+            break;
+          case 3:
+            readGlobalType(wasm, state, sectionEnd, "imported global");
+            break;
+          case 4:
+            if (state.pos >= sectionEnd) throw new Error("truncated tag attribute");
+            state.pos++;
+            readU32Leb(wasm, state, sectionEnd, "imported tag type index");
+            break;
+          default:
+            throw new Error(`unknown import descriptor ${kind}`);
+        }
+      }
+      if (state.pos !== sectionEnd) throw new Error("import section has trailing bytes");
+    }
+    state.pos = sectionEnd;
+  }
+  return imports;
+}
+
+function normalizeSuspendingImports(value) {
+  if (value === undefined) return Object.freeze([]);
+  if (!Array.isArray(value)) {
+    throw new TypeError("suspendingImports must be an array");
+  }
+  const normalized = [];
+  const seen = new Set();
+  for (const [index, descriptor] of value.entries()) {
+    if (descriptor === null || typeof descriptor !== "object" ||
+      Object.getPrototypeOf(descriptor) !== Object.prototype) {
+      throw new TypeError(`suspendingImports[${index}] must be a plain { module, name } object`);
+    }
+    const keys = Reflect.ownKeys(descriptor);
+    if (keys.length !== 2 || !keys.includes("module") || !keys.includes("name")) {
+      throw new TypeError(`suspendingImports[${index}] must contain only module and name`);
+    }
+    const moduleProperty = Object.getOwnPropertyDescriptor(descriptor, "module");
+    const nameProperty = Object.getOwnPropertyDescriptor(descriptor, "name");
+    if (!moduleProperty || !("value" in moduleProperty) ||
+      !nameProperty || !("value" in nameProperty)) {
+      throw new TypeError(`suspendingImports[${index}] module and name must be data properties`);
+    }
+    const { module, name } = descriptor;
+    if (typeof module !== "string" || module.length === 0) {
+      throw new TypeError(`suspendingImports[${index}].module must be a non-empty string`);
+    }
+    if (typeof name !== "string" || name.length === 0) {
+      throw new TypeError(`suspendingImports[${index}].name must be a non-empty string`);
+    }
+    unicodeScalarUtf8(module, `suspendingImports[${index}].module`);
+    unicodeScalarUtf8(name, `suspendingImports[${index}].name`);
+    if (module === "weave" && name === "poll") {
+      throw new TypeError("weave.poll cannot be a suspending import");
+    }
+    const key = JSON.stringify([module, name]);
+    if (seen.has(key)) {
+      throw new TypeError(`duplicate suspending import ${module}.${name}`);
+    }
+    seen.add(key);
+    normalized.push(Object.freeze({ module, name }));
+  }
+  return Object.freeze(normalized);
+}
+
 /**
  * services: Map name -> { imports: {module: {name: fn}}, snapshot(): Uint8Array,
  *                         restore(bytes): void }
@@ -920,6 +1012,11 @@ function requireSynchronous(result, operation) {
  * effects; fence external resource ownership at the application layer.
  */
 export class WeaveInstance {
+  /**
+   * @param {Uint8Array} wasmBytes
+   * @param {Map} services
+   * @param {{ yieldMs?: number, suspendingImports?: Array<{ module: string, name: string }> }} opts
+   */
   constructor(wasmBytes, services, opts = {}) {
     // Own the module bytes and service membership used for its identity.
     // Service implementation objects themselves remain application-owned.
@@ -945,6 +1042,10 @@ export class WeaveInstance {
     if (!Number.isFinite(this.yieldMs) || this.yieldMs < 0) {
       throw new RangeError("yieldMs must be a finite non-negative number");
     }
+    Object.defineProperty(this, "suspendingImports", {
+      value: normalizeSuspendingImports(opts.suspendingImports),
+      enumerable: true,
+    });
     this.lastYield = 0;
     // poll behavior: "run" | "unwind" | "initializing" | {afterPolls: n}
     this.pollMode = "run";
@@ -960,7 +1061,21 @@ export class WeaveInstance {
     const life = requireInstanceState(this, "instantiate", ["created"]);
     life.state = "instantiating";
     try {
+      const selectedImports = new Set(
+        this.suspendingImports.map(({ module, name }) => JSON.stringify([module, name])),
+      );
+      if (selectedImports.size > 0) {
+        const missingApis = [];
+        if (typeof WebAssembly.Suspending !== "function") missingApis.push("WebAssembly.Suspending");
+        if (typeof WebAssembly.promising !== "function") missingApis.push("WebAssembly.promising");
+        if (missingApis.length > 0) {
+          throw new TypeError(
+            `JSPI (suspendingImports) was requested on an unsupported runtime; missing ${missingApis.join(" and ")}`,
+          );
+        }
+      }
       const imports = Object.create(null);
+      const suppliedFunctions = new Set();
       imports.weave = Object.assign(Object.create(null), { poll: () => this._poll() });
       for (const svc of this.services.values()) {
         for (const [mod, fns] of Object.entries(svc.imports ?? {})) {
@@ -969,16 +1084,65 @@ export class WeaveInstance {
             if (Object.hasOwn(imports[mod], name)) {
               throw new TypeError(`duplicate or reserved host import ${mod}.${name}`);
             }
-            imports[mod][name] = typeof value === "function" ? (...args) => {
-              const result = value(...args);
-              requireSynchronous(result, `host import ${mod}.${name}`);
-              return result;
-            } : value;
+            if (typeof value === "function") {
+              const key = JSON.stringify([mod, name]);
+              suppliedFunctions.add(key);
+              const hostImport = (...args) => {
+                const result = value(...args);
+                if (!selectedImports.has(key)) {
+                  requireSynchronous(result, `host import ${mod}.${name}`);
+                }
+                return result;
+              };
+              if (selectedImports.has(key)) {
+                try {
+                  imports[mod][name] = new WebAssembly.Suspending(hostImport);
+                } catch (error) {
+                  throw new Error(
+                    `failed to create JSPI suspending wrapper for host import ${mod}.${name}`,
+                    { cause: error },
+                  );
+                }
+              } else {
+                imports[mod][name] = hostImport;
+              }
+            } else {
+              imports[mod][name] = value;
+            }
+          }
+        }
+      }
+      if (selectedImports.size > 0) {
+        const declared = declaredModuleImports(this.wasmBytes);
+        for (const { module, name } of this.suspendingImports) {
+          const imported = declared.find((item) => item.module === module && item.name === name);
+          if (!imported || imported.kind !== 0) {
+            throw new TypeError(`suspending import ${module}.${name} is not a declared function import`);
+          }
+          const key = JSON.stringify([module, name]);
+          if (!suppliedFunctions.has(key)) {
+            throw new TypeError(`suspending import ${module}.${name} must be supplied as a JavaScript function`);
           }
         }
       }
       const { instance } = await WebAssembly.instantiate(this.wasmBytes, imports);
+      const promisingExports = new Map();
+      if (selectedImports.size > 0) {
+        const exportNames = [
+          "__weave_init",
+          "__weave_resume",
+          ...this.meta.entries.map(({ name }) => name),
+        ];
+        for (const name of new Set(exportNames)) {
+          try {
+            promisingExports.set(name, WebAssembly.promising(instance.exports[name]));
+          } catch (error) {
+            throw new Error(`failed to create JSPI promising wrapper for export ${name}`, { cause: error });
+          }
+        }
+      }
       this.instance = instance;
+      this.promisingExports = promisingExports;
       life.state = "uninitialized";
       return this;
     } catch (error) {
@@ -1013,6 +1177,21 @@ export class WeaveInstance {
   init() {
     const life = requireInstanceState(this, "init", ["uninitialized"]);
     life.state = "initializing";
+    if (this.suspendingImports.length > 0) {
+      const previousPollMode = this.pollMode;
+      this.pollMode = "initializing";
+      return (async () => {
+        try {
+          await this.promisingExports.get("__weave_init")();
+          life.state = "ready";
+        } catch (error) {
+          life.state = "failed";
+          throw error;
+        } finally {
+          this.pollMode = previousPollMode;
+        }
+      })();
+    }
     // The relocated guest start function must finish before an entry can run.
     // init() is synchronous, so there is no driver to resume a yielded start;
     // suppress all polls, including a time slice expiring during initialization.
@@ -1090,10 +1269,18 @@ export class WeaveInstance {
         try {
           if (phase === "start") {
             this.setG(G.state, STATE_RUN);
-            this.ex()[entry](...args);
+            if (this.suspendingImports.length > 0) {
+              await this.promisingExports.get(entry)(...args);
+            } else {
+              this.ex()[entry](...args);
+            }
             phase = "resume";
           } else {
-            this.ex().__weave_resume();
+            if (this.suspendingImports.length > 0) {
+              await this.promisingExports.get("__weave_resume")();
+            } else {
+              this.ex().__weave_resume();
+            }
           }
           const flag = this.g(G.flag);
           if (flag === FLAG_DONE) {
@@ -1223,6 +1410,10 @@ export class WeaveInstance {
 
   serviceBlobs() {
     const life = instanceLifecycles.get(this);
+    if (this.suspendingImports.length > 0 &&
+      (life.state === "running" || life.state === "initializing")) {
+      throw invalidState("serviceBlobs", life.state);
+    }
     if (life.snapshottingServices || life.restoringServices) {
       throw invalidState("serviceBlobs", "service callback in progress");
     }

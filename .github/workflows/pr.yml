@@ -71,6 +71,8 @@ jobs:
         with:
           node: "true"
       - run: .github/ci/run-unit.sh js
+      - name: Run JSPI in headless Chrome
+        run: .github/ci/browser-jspi-smoke.sh
 
   go:
     name: Go tests
