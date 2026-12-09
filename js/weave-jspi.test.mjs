@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { SourceMigration, WeaveInstance, acceptMigration } from "./weave.mjs";
-import { jspiWasm } from "./test-support/jspi-fixture.mjs";
+import { lifecycleWasm } from "./test-support/lifecycle-fixture.mjs";
 import { jspiReturnWasm } from "./test-support/jspi-return-fixture.mjs";
 
 const TICK = [{ module: "host", name: "tick" }];
@@ -33,7 +33,7 @@ function services({ initialized, tick, snapshot, restore } = {}) {
 
 function instance({ imports, opts, snapshot, restore } = {}) {
   return new WeaveInstance(
-    jspiWasm(),
+    lifecycleWasm(),
     services({ ...imports, snapshot, restore }),
     opts,
   );
@@ -136,6 +136,15 @@ test("selection is copied and frozen before caller mutation", async () => {
   await inst.instantiate();
   await inst.init();
   assert.deepEqual(await inst.drive("run", [1]), { status: "done", results: [1] });
+
+  const nullProto = Object.assign(Object.create(null), { module: "host", name: "tick" });
+  const nullProtoInst = instance({
+    imports: { tick: () => Promise.resolve() },
+    opts: { suspendingImports: [nullProto] },
+  });
+  await nullProtoInst.instantiate();
+  await nullProtoInst.init();
+  assert.deepEqual(await nullProtoInst.drive("run", [1]), { status: "done", results: [1] });
 });
 
 test("selected names must be declared function imports supplied by JavaScript functions", async () => {
@@ -377,6 +386,23 @@ test("async initialization owns lifecycle until its selected import settles", as
   assert.deepEqual(await inst.drive("run", [1]), { status: "done", results: [1] });
 });
 
+test("async initialization suppresses polls even if pollMode changes while suspended", async () => {
+  const gate = deferred();
+  const inst = instance({
+    imports: { initialized: () => gate.promise },
+    opts: { suspendingImports: INITIALIZED, yieldMs: 0 },
+  });
+  await inst.instantiate();
+  const initializing = inst.init();
+  assert.equal(inst.lifecycle, "initializing");
+  inst.pollMode = "unwind";
+  gate.resolve();
+  await initializing;
+  assert.equal(inst.lifecycle, "ready");
+  inst.pollMode = "run";
+  assert.deepEqual(await inst.drive("run", [2]), { status: "done", results: [3] });
+});
+
 test("rejected async initialization is terminal", async () => {
   const failure = new Error("init failed");
   const inst = instance({
@@ -579,32 +605,54 @@ class MemoryEndpoint {
   }
 }
 
-test("migration finish rejects while a resumed JSPI import is pending without releasing the driver", async () => {
+test("migration precopy and finish reject while a resumed JSPI import is pending without releasing the driver", async (t) => {
   const gate = deferred();
   let pending = false;
-  let writes = 0;
   const inst = await initializedInstance({
     imports: { tick: () => pending ? gate.promise : Promise.resolve() },
     opts: { suspendingImports: TICK, yieldMs: 60_000 },
   });
   inst.pollMode = { afterPolls: 3 };
   assert.deepEqual(await inst.drive("run", [6], () => "hold"), { status: "held" });
-  const migration = new SourceMigration({
-    async write() { writes++; },
-    readExact: () => new Promise(() => {}),
-  }, inst, "jspi-test", { budgetBytes: 1_000, maxRounds: 1 });
-  // Reach final-copy preflight after a simulated successful handshake.
-  migration._phase = "precopy";
+
+  const source = new MemoryEndpoint();
+  const target = new MemoryEndpoint();
+  source.peer = target;
+  target.peer = source;
+  t.after(() => { source.close(); target.close(); });
+  const acceptance = acceptMigration(target, () => services(), {
+    suspendingImports: TICK,
+    targetReadTimeoutMs: 1_000,
+    targetSessionTimeoutMs: 3_000,
+  });
+  void acceptance.catch(() => {});
+
+  const migration = new SourceMigration(source, inst, "jspi-test", {
+    budgetBytes: 1_000,
+    maxRounds: 1,
+    readTimeoutMs: 1_000,
+    commitTimeoutMs: 1_000,
+  });
+  await migration.handshake();
+
+  let writesAfterHandshake = 0;
+  const origWrite = source.write.bind(source);
+  source.write = async (bytes) => { writesAfterHandshake++; return origWrite(bytes); };
+
   pending = true;
   const driving = inst.drive(null, null);
   void driving.catch(() => {});
   assert.equal(inst.lifecycle, "running");
+  await assert.rejects(migration.precopyStep(), /running/);
   await assert.rejects(migration.finish(), /running/);
-  assert.equal(writes, 0);
+  assert.equal(writesAfterHandshake, 0);
   assert.equal(inst.lifecycle, "running");
   await assert.rejects(inst.drive(null, null), /running/);
   gate.resolve();
   assert.deepEqual(await driving, { status: "done", results: [21] });
+  await migration.abort();
+  target.close();
+  await assert.rejects(acceptance);
 });
 
 test("source migration transfers a completed async call and target suspends after COMMIT", async (t) => {

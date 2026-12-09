@@ -969,8 +969,10 @@ function normalizeSuspendingImports(value) {
   const normalized = [];
   const seen = new Set();
   for (const [index, descriptor] of value.entries()) {
-    if (descriptor === null || typeof descriptor !== "object" ||
-      Object.getPrototypeOf(descriptor) !== Object.prototype) {
+    const proto = descriptor === null || typeof descriptor !== "object"
+      ? undefined
+      : Object.getPrototypeOf(descriptor);
+    if (proto === undefined || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
       throw new TypeError(`suspendingImports[${index}] must be a plain { module, name } object`);
     }
     const keys = Reflect.ownKeys(descriptor);
@@ -1154,8 +1156,9 @@ export class WeaveInstance {
 
   _poll() {
     this.pollCount++;
-    if (this.pollMode === "initializing") return 0;
-    if (instanceLifecycles.get(this).driver?.signal?.aborted) return 1;
+    const life = instanceLifecycles.get(this);
+    if (life.state === "initializing" || this.pollMode === "initializing") return 0;
+    if (life.driver?.signal?.aborted) return 1;
     if (this.pollMode === "unwind") return 1;
     if (typeof this.pollMode === "object" && "afterPolls" in this.pollMode) {
       if (this.pollMode.afterPolls <= 0) return 1;

@@ -260,7 +260,6 @@ async function run(chromePath) {
 
   chrome = spawn(chromePath, [
     "--headless=new",
-    "--no-sandbox",
     "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
     "--remote-allow-origins=*",
@@ -291,6 +290,9 @@ async function run(chromePath) {
 
   const readyDeadline = Date.now() + TIMEOUT_MS;
   while (Date.now() < readyDeadline) {
+    if (cdp.exceptions.length > 0) {
+      throw new Error(`browser exceptions:\n${cdp.exceptions.join("\n")}`);
+    }
     if (await cdp.evaluate("Boolean(window.__weaveJspiSmoke)")) break;
     await delay(25);
   }
