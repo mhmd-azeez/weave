@@ -277,7 +277,7 @@ test("pending invocation owns lifecycle and excludes reentrant operations", asyn
   await assert.rejects(inst.drive("run", [1]), /running/);
   await turn();
   assert.equal(inst.lifecycle, "running");
-  assert.throws(() => inst.init(), /running/);
+  await assert.rejects(inst.init(), /running/);
   assert.throws(() => inst.checkpoint(), /running/);
   assert.throws(() => inst.restore({}), /running/);
   assert.throws(() => inst.serviceBlobs(), /running/);
@@ -364,7 +364,7 @@ test("async initialization owns lifecycle until its selected import settles", as
   const initializing = inst.init();
   assert.ok(initializing instanceof Promise);
   assert.equal(inst.lifecycle, "initializing");
-  assert.throws(() => inst.init(), /initializing/);
+  await assert.rejects(inst.init(), /initializing/);
   await assert.rejects(inst.drive("run", [1]), /initializing/);
   assert.throws(() => inst.checkpoint(), /initializing/);
   assert.throws(() => inst.restore({}), /initializing/);
@@ -386,17 +386,19 @@ test("rejected async initialization is terminal", async () => {
   await inst.instantiate();
   await assert.rejects(inst.init(), (error) => error === failure);
   assert.equal(inst.lifecycle, "failed");
-  assert.throws(() => inst.init(), /failed/);
+  await assert.rejects(inst.init(), /failed/);
 });
 
 test("service snapshots stay synchronous and a failed snapshot preserves the held continuation", async () => {
   const background = deferred();
-  let pending = true;
+  let mode = "async";
   const inst = await initializedInstance({
     imports: { tick: () => Promise.resolve() },
     opts: { suspendingImports: TICK },
     snapshot() {
-      return pending ? background.promise : new Uint8Array();
+      if (mode === "async") return background.promise;
+      if (mode === "pending") throw new Error("background operation still pending");
+      return new Uint8Array();
     },
   });
   inst.pollMode = { afterPolls: 3 };
@@ -404,7 +406,10 @@ test("service snapshots stay synchronous and a failed snapshot preserves the hel
   assert.throws(() => inst.checkpoint(), /host service jspi\.host\.v1 snapshot must be synchronous/);
   assert.equal(inst.lifecycle, "paused");
   background.resolve();
-  pending = false;
+  mode = "pending";
+  assert.throws(() => inst.checkpoint(), /background operation still pending/);
+  assert.equal(inst.lifecycle, "paused");
+  mode = "settled";
   assert.equal(inst.checkpoint().services.length, 1);
   assert.deepEqual(await inst.drive(null, null), { status: "done", results: [10] });
 });
@@ -450,13 +455,17 @@ test("async scalar import results flow through Wasm i32 and i64 arithmetic", asy
     value: () => Promise.resolve(37),
     wide: () => Promise.resolve(9007199254740993n),
   });
-  assert.equal(await inst.promisingExports.get("add")(), 42);
-  assert.equal(await inst.promisingExports.get("wide")(), 9007199254741000n);
+  assert.equal("promisingExports" in inst, false);
   assert.deepEqual(await inst.drive("add", []), { status: "done", results: [42] });
   assert.deepEqual(await inst.drive("wide", []), {
     status: "done",
     results: [9007199254741000n],
   });
+
+  const plainReturn = await initializedReturnValueInstance({
+    value: () => 37,
+  });
+  assert.deepEqual(await plainReturn.drive("add", []), { status: "done", results: [42] });
 });
 
 test("nested helper suspends repeatedly and accumulates async import results", async () => {

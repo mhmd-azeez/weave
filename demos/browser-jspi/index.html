@@ -4,9 +4,18 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Weave JSPI browser smoke test</title>
+    <style>
+      body { font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; max-width: 720px; margin: 32px auto; padding: 0 20px; color: #16181a; background: #fafaf8; }
+      h1 { font-size: 18px; margin: 0 0 8px; }
+      #meta { color: #555; font-size: 12px; margin: 0 0 16px; }
+      #result { background: #fff; border: 1px solid #d8d8d4; border-radius: 6px; padding: 16px; white-space: pre-wrap; margin: 0; }
+      #result.pass { border-color: #2e6b3a; color: #163a1e; }
+      #result.fail { border-color: #a61e22; color: #7a1216; }
+    </style>
   </head>
   <body>
-    <h1>Weave JSPI browser smoke test</h1>
+    <h1>Weave JSPI Browser Smoke Test</h1>
+    <p id="meta"></p>
     <pre id="result">Running real browser checks...</pre>
     <script type="module">
       import { WeaveInstance } from "/weave.mjs";
@@ -43,11 +52,17 @@
         assert(typeof WebAssembly.Suspending === "function", "WebAssembly.Suspending is unavailable");
         assert(typeof WebAssembly.promising === "function", "WebAssembly.promising is unavailable");
 
-        const scalar = instance({ value: () => later(40) });
+        document.querySelector("#meta").textContent = navigator.userAgent;
+        const scalar = instance({
+          value: () => later(40),
+          wide: () => later(9007199254740993n),
+        });
         await scalar.instantiate();
         await scalar.init();
-        assert(await scalar.promisingExports.get("add")() === 45, "i32 result did not flow through Wasm arithmetic");
-        assert((await scalar.drive("add", [])).results[0] === 45, "WeaveInstance lost the i32 entry result");
+        const addOutcome = await scalar.drive("add", []);
+        assert(addOutcome.status === "done" && addOutcome.results[0] === 45, "WeaveInstance lost the i32 entry result");
+        const wideOutcome = await scalar.drive("wide", []);
+        assert(wideOutcome.status === "done" && wideOutcome.results[0] === 9007199254741000n, "WeaveInstance lost the i64 entry result");
 
         const ticks = [];
         const repeated = instance({
@@ -97,19 +112,23 @@
         assert(calls.join(",") === "first,second", `unexpected restored import calls: ${calls.join(",")}`);
 
         return [
-          "JSPI feature detection: passed",
-          "async i32 return and Wasm arithmetic: passed",
-          "nested repeated suspensions: passed",
-          "async initialization result: passed",
-          "checkpoint, restore, resume, and second async result: passed",
+          "JSPI feature detection: passed (WebAssembly.Suspending + WebAssembly.promising)",
+          "async i32/i64 return and Wasm arithmetic: passed (40 + 5 = 45; 9007199254740993n + 7n = 9007199254741000n)",
+          "nested repeated suspensions: passed (ticks [1,2,3] -> sum 12)",
+          "async initialization result: passed (__weave_init stored 0x1234 -> read 0x1234)",
+          "checkpoint, restore, resume, and second async result: passed (first 17 -> unwind -> restore -> second 25 -> 42)",
         ];
       }
 
       window.__weaveJspiSmoke = run().then((checks) => {
-        document.querySelector("#result").textContent = checks.join("\n");
+        const el = document.querySelector("#result");
+        el.className = "pass";
+        el.textContent = checks.map((c) => `PASS  ${c}`).join("\n");
         return { checks };
       }).catch((error) => {
-        document.querySelector("#result").textContent = `FAIL: ${error.stack ?? error}`;
+        const el = document.querySelector("#result");
+        el.className = "fail";
+        el.textContent = `FAIL: ${error.stack ?? error}`;
         throw error;
       });
     </script>

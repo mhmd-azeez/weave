@@ -1051,7 +1051,7 @@ export class WeaveInstance {
     this.pollMode = "run";
     this.pollCount = 0;
     this.instance = null;
-    instanceLifecycles.set(this, { state: "created", driver: null, migration: null });
+    instanceLifecycles.set(this, { state: "created", driver: null, migration: null, promisingExports: null });
   }
 
   /** Host-side lifecycle; independent of caller-writable Wasm globals. */
@@ -1087,16 +1087,9 @@ export class WeaveInstance {
             if (typeof value === "function") {
               const key = JSON.stringify([mod, name]);
               suppliedFunctions.add(key);
-              const hostImport = (...args) => {
-                const result = value(...args);
-                if (!selectedImports.has(key)) {
-                  requireSynchronous(result, `host import ${mod}.${name}`);
-                }
-                return result;
-              };
               if (selectedImports.has(key)) {
                 try {
-                  imports[mod][name] = new WebAssembly.Suspending(hostImport);
+                  imports[mod][name] = new WebAssembly.Suspending((...args) => value(...args));
                 } catch (error) {
                   throw new Error(
                     `failed to create JSPI suspending wrapper for host import ${mod}.${name}`,
@@ -1104,7 +1097,11 @@ export class WeaveInstance {
                   );
                 }
               } else {
-                imports[mod][name] = hostImport;
+                imports[mod][name] = (...args) => {
+                  const result = value(...args);
+                  requireSynchronous(result, `host import ${mod}.${name}`);
+                  return result;
+                };
               }
             } else {
               imports[mod][name] = value;
@@ -1115,8 +1112,10 @@ export class WeaveInstance {
       if (selectedImports.size > 0) {
         const declared = declaredModuleImports(this.wasmBytes);
         for (const { module, name } of this.suspendingImports) {
-          const imported = declared.find((item) => item.module === module && item.name === name);
-          if (!imported || imported.kind !== 0) {
+          const isDeclaredFunction = declared.some(
+            (item) => item.module === module && item.name === name && item.kind === 0,
+          );
+          if (!isDeclaredFunction) {
             throw new TypeError(`suspending import ${module}.${name} is not a declared function import`);
           }
           const key = JSON.stringify([module, name]);
@@ -1126,8 +1125,8 @@ export class WeaveInstance {
         }
       }
       const { instance } = await WebAssembly.instantiate(this.wasmBytes, imports);
-      const promisingExports = new Map();
-      if (selectedImports.size > 0) {
+      const promisingExports = selectedImports.size > 0 ? new Map() : null;
+      if (promisingExports !== null) {
         const exportNames = [
           "__weave_init",
           "__weave_resume",
@@ -1142,7 +1141,7 @@ export class WeaveInstance {
         }
       }
       this.instance = instance;
-      this.promisingExports = promisingExports;
+      life.promisingExports = promisingExports;
       life.state = "uninitialized";
       return this;
     } catch (error) {
@@ -1175,23 +1174,11 @@ export class WeaveInstance {
   memBytes(i = 0) { return new Uint8Array(this.mem(i).buffer); }
 
   init() {
+    if (this.suspendingImports.length > 0) {
+      return this._initAsync();
+    }
     const life = requireInstanceState(this, "init", ["uninitialized"]);
     life.state = "initializing";
-    if (this.suspendingImports.length > 0) {
-      const previousPollMode = this.pollMode;
-      this.pollMode = "initializing";
-      return (async () => {
-        try {
-          await this.promisingExports.get("__weave_init")();
-          life.state = "ready";
-        } catch (error) {
-          life.state = "failed";
-          throw error;
-        } finally {
-          this.pollMode = previousPollMode;
-        }
-      })();
-    }
     // The relocated guest start function must finish before an entry can run.
     // init() is synchronous, so there is no driver to resume a yielded start;
     // suppress all polls, including a time slice expiring during initialization.
@@ -1199,6 +1186,22 @@ export class WeaveInstance {
     this.pollMode = "initializing";
     try {
       this.ex().__weave_init();
+      life.state = "ready";
+    } catch (error) {
+      life.state = "failed";
+      throw error;
+    } finally {
+      this.pollMode = previousPollMode;
+    }
+  }
+
+  async _initAsync() {
+    const life = requireInstanceState(this, "init", ["uninitialized"]);
+    life.state = "initializing";
+    const previousPollMode = this.pollMode;
+    this.pollMode = "initializing";
+    try {
+      await life.promisingExports.get("__weave_init")();
       life.state = "ready";
     } catch (error) {
       life.state = "failed";
@@ -1270,14 +1273,14 @@ export class WeaveInstance {
           if (phase === "start") {
             this.setG(G.state, STATE_RUN);
             if (this.suspendingImports.length > 0) {
-              await this.promisingExports.get(entry)(...args);
+              await life.promisingExports.get(entry)(...args);
             } else {
               this.ex()[entry](...args);
             }
             phase = "resume";
           } else {
             if (this.suspendingImports.length > 0) {
-              await this.promisingExports.get("__weave_resume")();
+              await life.promisingExports.get("__weave_resume")();
             } else {
               this.ex().__weave_resume();
             }
@@ -1866,6 +1869,7 @@ export async function acceptMigration(transport, makeServices, opts = {}) {
   if (opts.authorizeOffer !== undefined && typeof opts.authorizeOffer !== "function") {
     throw new TypeError("authorizeOffer must be a function");
   }
+  normalizeSuspendingImports(opts.suspendingImports);
   const targetReadTimeoutMs = opts.targetReadTimeoutMs ?? 120_000;
   const targetSessionTimeoutMs = opts.targetSessionTimeoutMs ?? 10 * 60_000;
   const commitAckWriteTimeoutMs = opts.commitAckWriteTimeoutMs ?? 10;

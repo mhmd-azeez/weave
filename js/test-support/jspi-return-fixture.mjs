@@ -137,7 +137,7 @@ function i32Load(offset = 0) {
 }
 
 function entryBody(index, instructions) {
-  return functionBody([...selectEntry(index), ...instructions]);
+  return functionBody([...selectEntry(index), ...setGlobal(1, 0), ...instructions]);
 }
 
 const entries = [
